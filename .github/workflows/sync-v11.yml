@@ -1,0 +1,33 @@
+name: sync-v11
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sync zip contents to repo root
+        run: |
+          set -eux
+          test -f 20006-merged.zip
+          mkdir -p /tmp/extract
+          unzip -q 20006-merged.zip -d /tmp/extract
+          find /tmp/extract -type f | sort
+          SRC=/tmp/extract
+          if [ -d /tmp/extract/20006 ]; then SRC=/tmp/extract/20006; fi
+          COUNT=$(find "$SRC" -type f | wc -l)
+          echo "source files: $COUNT"
+          test "$COUNT" -eq 30
+          find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp -a "$SRC"/. .
+          find . -path ./.git -prune -o -type f -print | sort
+          COUNT2=$(find . -path ./.git -prune -o -type f -print | wc -l)
+          echo "repo files: $COUNT2"
+          test "$COUNT2" -eq 30
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          git commit -m "Update to v1.1"
+          git push

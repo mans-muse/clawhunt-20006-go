@@ -25,9 +25,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -120,8 +122,10 @@ func grpcStatusFor(httpCode int) int {
 	}
 }
 
-// callInternal runs the shared HTTP handler logic in-process.
-func (s *store) callInternal(method, path string, headers http.Header, body []byte) (int, []byte) {
+// callInternal runs the shared HTTP handler logic in-process, returning
+// its response headers too so propagated metadata (x-request-id,
+// x-tenant-id) can be returned to the gRPC caller.
+func (s *store) callInternal(method, path string, headers http.Header, body []byte) (int, http.Header, []byte) {
 	req := httptest.NewRequest(method, path, bytes.NewReader(body))
 	for k, vs := range headers {
 		for _, v := range vs {
@@ -130,48 +134,72 @@ func (s *store) callInternal(method, path string, headers http.Header, body []by
 	}
 	rec := httptest.NewRecorder()
 	s.routes().ServeHTTP(rec, req)
-	return rec.Code, rec.Body.Bytes()
+	return rec.Code, rec.Header(), rec.Body.Bytes()
 }
 
 func (s *store) grpcHandler(w http.ResponseWriter, r *http.Request) {
+	// Metadata propagation: x-request-id is echoed when sent and
+	// generated when absent, on success AND error replies (initial +
+	// trailing metadata), exactly like the HTTP gateway header.
+	rid := r.Header.Get("X-Request-Id")
+	if rid == "" {
+		rid = "req-generated-" + strconv.FormatInt(atomic.AddInt64(&requestSeq, 1), 10)
+	}
+	tenantMeta := r.Header.Get("X-Tenant-Id")
+	// Auth before method routing (incl. unknown methods): no token ->
+	// UNAUTHENTICATED (16), never UNIMPLEMENTED that bypasses auth.
+	if r.Header.Get("Authorization") != "Bearer "+serviceToken {
+		grpcReply(w, 16, "unauthorized", nil, rid, tenantMeta)
+		return
+	}
 	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc") {
-		http.Error(w, "expected application/grpc", http.StatusUnsupportedMediaType)
+		grpcReply(w, 3, "expected application/grpc", nil, rid, tenantMeta)
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err != nil || len(raw) < 5 {
-		grpcReply(w, 3, "bad grpc frame", nil)
+	if err != nil || len(raw) < 5 || raw[0] != 0 {
+		grpcReply(w, 3, "bad grpc frame", nil, rid, tenantMeta)
 		return
 	}
 	msgLen := binary.BigEndian.Uint32(raw[1:5])
-	if uint32(len(raw)-5) < msgLen {
-		grpcReply(w, 3, "truncated grpc frame", nil)
+	if uint32(len(raw)-5) != msgLen {
+		grpcReply(w, 3, "truncated grpc frame", nil, rid, tenantMeta)
 		return
 	}
 	fields := pbDecode(raw[5 : 5+msgLen])
-	// Propagate auth/tenant metadata exactly like the gateway headers.
-	h := http.Header{}
-	if v := r.Header.Get("Authorization"); v != "" {
-		h.Set("Authorization", v)
-	}
-	tenant := r.Header.Get("X-Tenant-Id")
+	method := strings.TrimPrefix(r.URL.Path, "/usercenter.v2.UserService/")
+	// Tenant metadata wins; the request message tenant field is the
+	// fallback (field 3 for List/Create, field 2 for Get/Deactivate).
+	tenant := tenantMeta
 	if tenant == "" {
-		tenant = pbGetString(fields, 3) // tenant field in requests (List/Get/Create)
+		switch method {
+		case "ListUsers", "CreateUser":
+			tenant = pbGetString(fields, 3)
+		case "GetUser", "DeactivateUser":
+			tenant = pbGetString(fields, 2)
+		}
 	}
+	h := http.Header{}
+	h.Set("Authorization", r.Header.Get("Authorization"))
+	h.Set("X-Request-Id", rid)
 	if tenant != "" {
 		h.Set("X-Tenant-Id", tenant)
 	}
-	method := strings.TrimPrefix(r.URL.Path, "/usercenter.v2.UserService/")
 	var code int
+	var respHdr http.Header
 	var payload []byte
 	switch method {
 	case "ListUsers":
-		q := "/v1/users?limit=" + strconv.FormatInt(max64(pbGetInt(fields, 2), 0), 10)
+		q := url.Values{}
+		if limit := int32(pbGetInt(fields, 2)); limit != 0 {
+			// proto3 default 0 = server default (10); negative -> 400.
+			q.Set("limit", strconv.FormatInt(int64(limit), 10))
+		}
 		if c := pbGetString(fields, 1); c != "" {
-			q += "&cursor=" + c
+			q.Set("cursor", c) // url-escaped: no query-param injection
 		}
 		var body []byte
-		code, body = s.callInternal("GET", q, h, nil)
+		code, respHdr, body = s.callInternal("GET", "/v1/users?"+q.Encode(), h, nil)
 		if code == 200 {
 			var resp struct {
 				Items      []User  `json:"items"`
@@ -190,13 +218,9 @@ func (s *store) grpcHandler(w http.ResponseWriter, r *http.Request) {
 	case "GetUser", "DeactivateUser":
 		id := pbGetInt(fields, 1)
 		if method == "GetUser" {
-			code, payload = s.callInternal("GET", fmt.Sprintf("/v1/users/%d", id), h, nil)
+			code, respHdr, payload = s.callInternal("GET", fmt.Sprintf("/v1/users/%d", id), h, nil)
 		} else {
-			if tenant == "" {
-				tenant = pbGetString(fields, 2)
-				h.Set("X-Tenant-Id", tenant)
-			}
-			code, payload = s.callInternal("POST", fmt.Sprintf("/v1/users/%d/deactivate", id), h, nil)
+			code, respHdr, payload = s.callInternal("POST", fmt.Sprintf("/v1/users/%d/deactivate", id), h, nil)
 		}
 		if code == 200 {
 			var u User
@@ -209,33 +233,39 @@ func (s *store) grpcHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		body, _ := json.Marshal(map[string]string{
 			"name": pbGetString(fields, 1), "email": pbGetString(fields, 2)})
-		code, payload = s.callInternal("POST", "/v1/users", h, body)
+		code, respHdr, payload = s.callInternal("POST", "/v1/users", h, body)
 		if code == 200 || code == 201 {
 			var u User
 			json.Unmarshal(payload, &u)
 			payload = encodeUser(u)
 		}
 	default:
-		grpcReply(w, 12, "unimplemented method "+method, nil)
+		grpcReply(w, 12, "unimplemented method "+method, nil, rid, tenant)
 		return
+	}
+	if v := respHdr.Get("X-Request-Id"); v != "" {
+		rid = v
+	}
+	if v := respHdr.Get("X-Tenant-Id"); v != "" {
+		tenant = v
 	}
 	if code >= 400 {
-		grpcReply(w, grpcStatusFor(code), strings.TrimSpace(string(payload)), nil)
+		grpcReply(w, grpcStatusFor(code), strings.TrimSpace(string(payload)), nil, rid, tenant)
 		return
 	}
-	grpcReply(w, 0, "", payload)
+	grpcReply(w, 0, "", payload, rid, tenant)
 }
 
-func max64(a, b int64) int64 {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-func grpcReply(w http.ResponseWriter, status int, msg string, payload []byte) {
+// grpcReply returns propagated metadata both as initial metadata
+// (response headers) and trailing metadata (trailers): x-request-id
+// always, x-tenant-id when known.
+func grpcReply(w http.ResponseWriter, status int, msg string, payload []byte, rid, tenant string) {
 	w.Header().Set("Content-Type", "application/grpc")
-	w.Header().Set("Trailer", "Grpc-Status, Grpc-Message")
+	w.Header().Set("X-Request-Id", rid)
+	if tenant != "" {
+		w.Header().Set("X-Tenant-Id", tenant)
+	}
+	w.Header().Set("Trailer", "Grpc-Status, Grpc-Message, X-Request-Id, X-Tenant-Id")
 	w.WriteHeader(200)
 	if status == 0 {
 		frame := make([]byte, 5, 5+len(payload))
@@ -245,6 +275,10 @@ func grpcReply(w http.ResponseWriter, status int, msg string, payload []byte) {
 	w.Header().Set("Grpc-Status", strconv.Itoa(status))
 	if msg != "" {
 		w.Header().Set("Grpc-Message", strings.ReplaceAll(msg, "\n", " "))
+	}
+	w.Header().Set("X-Request-Id", rid)
+	if tenant != "" {
+		w.Header().Set("X-Tenant-Id", tenant)
 	}
 }
 

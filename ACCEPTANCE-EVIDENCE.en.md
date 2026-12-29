@@ -1,10 +1,10 @@
 # Acceptance evidence — 20006
 - Environment: go1.22.12 linux/amd64, Python 3.12.3 (re-checked 2026-12-29).
-- `./verify.sh solution` -> RESULT PASS 74/74, exit 0.
-- `./verify.sh workspace` -> RESULT FAIL 17/74, exit 1 (defective initial).
-- Empty dir -> FAIL 1/74; missing Go toolchain -> FAIL 1/74 (fixed denominator, no crash).
-- Mutants (sed-broken copies of solution): no tenant isolation 60/74 FAIL,
-  no idempotency 69/74 FAIL, no auth 56/74 FAIL.
-- Raw output: evidence.log (pre-hardening 35/35 and post-hardening 74/74 runs).
-- Not verified: Docker/compose not run on this machine (no Docker); files provided only.
-- Merged re-check (gap-closure gRPC/PG/coldstart + 74-check hardening): solution 74/74, workspace 17/74, empty dir 1/74; coldstart.sh real gRPC 6/6 PASS; fakepg persistence: create 201, GET after restart 200, idempotent replay 200 same id, same key in another tenant 201 new id. Docker/compose still not executed (no Docker); PG test is a wire fake, not real Postgres 16.
+- `./verify.sh solution` -> RESULT PASS 113/113, exit 0 (HTTP method-auth + signed cursors, 18 gRPC checks, 7 persistence/atomicity checks).
+- `./verify.sh workspace` -> RESULT FAIL 20/113, exit 1 (defective initial); empty dir -> FAIL 1/113 (fixed denominator, no crash).
+- Mutants (broken copies of solution, all FAIL): gRPC disabled 95/113 (all 18 grpc_* fail), non-atomic two-query PG create 111/113, 405-before-auth 108/113, unsigned cursor 111/113; earlier tenant/idempotency/auth mutants also FAIL (evidence.log).
+- `./coldstart.sh` -> real gRPC 18/18 PASS + COLDSTART PASS.
+- `python3 tests/blackbox_proof.py` -> BLACKBOX PROOF PASS: hardcode evasion FAIL 15/113, skip-persistence probe FAIL, reference persistence probe PASS, alt implementation (renamed internals, different cursor prefix) PASS 113/113.
+- Real PostgreSQL 16.2 (pgserver-bundled binaries, TCP+SCRAM, fresh DB, v1.1 code base): PG-backed verifier 74/74, gRPC 6/6, create -> restart -> get/replay all PASS; that run caught and fixed an idempotency-key NUL-byte bug.
+- Raw output: evidence.log (35/35 -> 74/74 -> 113/113 rounds).
+- Not verified: Docker/compose not run here (no Docker); the 113-check hardening's atomic multi-statement PG writes are verified against a wire-protocol fake (SCRAM + transaction semantics + fault injection) and were not re-run against real PostgreSQL, stated plainly.

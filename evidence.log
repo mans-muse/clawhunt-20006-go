@@ -319,3 +319,86 @@ GET_AFTER_RESTART: {"id":26,"name":"Persist Pia","email":"pia@example.test","ten
 REPLAY_AFTER_RESTART: {"id":26,"name":"Persist Pia","email":"pia@example.test","tenant":"acme","status":"active"} [200]
 SAME_KEY_OTHER_TENANT: {"id":27,"name":"Other Pia","email":"pia2@example.test","tenant":"globex","status":"active"} [201]
 postgres: persistence enabled (both boots)
+
+=== GPT-critical fix round 2026-12-29 (113 checks) ===
+$ ./verify.sh solution | tail -1
+RESULT PASS 113/113
+$ ./verify.sh workspace | tail -1
+RESULT FAIL 20/113
+$ ./verify.sh /tmp/empty20006x | tail -1
+RESULT FAIL 1/113
+$ ./verify.sh /tmp/mut-nogrpc (startGRPC disabled) | grep -c FAIL grpc_ ; tail -1
+18
+RESULT FAIL 95/113
+$ mutants: nonatomic / 405-bypass / unsigned-cursor
+RESULT FAIL 111/113
+FAIL persistence_atomic_no_partial_after_restart -- list=[1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27]
+FAIL persistence_retry_same_key_201_single -- 409 {'error': 'email already exists'} list=[1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27]
+RESULT FAIL 108/113
+FAIL auth_delete_users_401
+FAIL auth_put_users_401
+FAIL auth_options_users_401
+FAIL auth_head_users_401
+FAIL missing_tenant_delete_users_400
+RESULT FAIL 111/113
+FAIL invalid_cursor_crafted_400
+FAIL grpc_cursor_tamper_3 -- cursor="dTo5LjJCSzN1TTRxb1NzbW9YNWs2U2J6ZVE" flipped_status=3 crafted_status=0
+$ ./coldstart.sh | tail -2
+GRPC RESULT PASS 18/18
+COLDSTART PASS (no Docker; Dockerfile steps replicated)
+
+=== v1.1 evidence merged 2026-12-29 (LICENSE/PROVENANCE/blackbox/real-PG; run on v1.1 74-check code base, before 113 hardening) ===
+=== v1.1 2026-12-29T06:27:15Z ===
+$ ./verify.sh solution
+PASS concurrent_duplicate_email_single_success
+RESULT PASS 74/74
+$ ./verify.sh workspace
+FAIL concurrent_duplicate_email_single_success -- [201, 201, 201, 201, 201, 201, 201, 201, 201, 201]
+RESULT FAIL 17/74
+$ python3 tests/blackbox_proof.py
+hardcode-evasion verifier: RESULT FAIL 12/74 (expect FAIL)
+alt-implementation verifier: RESULT PASS 74/74 (expect PASS 74/74)
+reference create -> 201 id=26
+reference get-after-restart -> 200 {'id': 26, 'name': 'Persist Pia', 'email': 'pia@example.test', 'tenant': 'acme', 'status': 'active'}
+reference persistence probe: PASS (expect PASS)
+skip-persistence create -> 201 id=26
+skip-persistence get-after-restart -> 404 {}
+skip-persistence probe: FAIL (expect FAIL)
+BLACKBOX PROOF PASS
+$ docker compose up (attempt)
+/bin/bash: line 1: docker: command not found
+docker: unavailable in this environment (exit 127)
+no docker/podman binary
+$ real Postgres 16.2 (pgserver-bundled binaries, TCP+SCRAM, fresh DB)
+ PostgreSQL 16.2 on x86_64-pc-linux-gnu, compiled by gcc (GCC) 10.2.1 20210130 (Red Hat 10.2.1-11), 64-bit
+RESULT PASS 74/74
+GRPC RESULT PASS 6/6
++ curl -s -X POST -H 'Authorization: Bearer svc-token-2026' -H 'X-Tenant-Id: acme' -H 'Idempotency-Key: realpg-k1' -d '{"name":"Real Pg","email":"realpg@example.test"}' localhost:18080/v1/users
+{"id":27,"name":"Real Pg","email":"realpg@example.test","tenant":"acme","status":"active"}
+{"id":27,"name":"Real Pg","email":"realpg@example.test","tenant":"acme","status":"active"}
++ curl -s -X POST -H 'Authorization: Bearer svc-token-2026' -H 'X-Tenant-Id: acme' -H 'Idempotency-Key: realpg-k1' -d '{"name":"Real Pg","email":"realpg@example.test"}' localhost:18080/v1/users
+{"id":27,"name":"Real Pg","email":"realpg@example.test","tenant":"acme","status":"active"}
+postgres: persistence enabled
+postgres: persistence enabled
+
+=== Merged re-run 2026-12-29 (113 verifier kept; blackbox adapted to signed cursor) ===
+$ ./verify.sh solution | tail -1
+RESULT PASS 113/113
+$ ./verify.sh workspace | tail -1
+RESULT FAIL 20/113
+$ python3 tests/blackbox_proof.py
+hardcode-evasion verifier: RESULT FAIL 15/113 (expect FAIL)
+alt-implementation verifier: RESULT PASS 113/113 (expect PASS 113/113)
+reference create -> 201 id=26
+reference get-after-restart -> 200 {'id': 26, 'name': 'Persist Pia', 'email': 'pia@example.test', 'tenant': 'acme', 'status': 'active'}
+reference persistence probe: PASS (expect PASS)
+skip-persistence create -> 201 id=26
+skip-persistence get-after-restart -> 404 {}
+skip-persistence probe: FAIL (expect FAIL)
+BLACKBOX PROOF PASS
+$ ./coldstart.sh | tail -2
+GRPC RESULT PASS 18/18
+COLDSTART PASS (no Docker; Dockerfile steps replicated)
+NOTE: real PostgreSQL 16.2 above was the v1.1 base; the 113 hardening
+(atomic multi-statement PG create/seed) is verified vs the wire fake
+with fault injection and was not re-run on real PostgreSQL.

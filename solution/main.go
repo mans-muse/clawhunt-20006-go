@@ -1,6 +1,9 @@
 package main
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -38,6 +41,9 @@ type store struct {
 	nextID int64
 	idem   map[string]idemRecord
 	pg     *pgStore // nil = in-memory; set when DATABASE_URL is configured
+	// cursorSecret signs pagination cursors (per-process, never exposed):
+	// only server-issued cursors verify; any tampering/crafting -> 400.
+	cursorSecret []byte
 }
 type idemRecord struct {
 	fingerprint string
@@ -45,7 +51,11 @@ type idemRecord struct {
 }
 
 func newStore() *store {
-	s := &store{users: map[int64]*User{}, nextID: 26, idem: map[string]idemRecord{}}
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		panic(err)
+	}
+	s := &store{users: map[int64]*User{}, nextID: 26, idem: map[string]idemRecord{}, cursorSecret: secret}
 	for i := int64(1); i <= 25; i++ {
 		tenant := "globex"
 		if i%2 == 1 {
@@ -64,6 +74,16 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 func errJSON(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+// queryParam reports presence separately: "?limit=" / "?cursor=" (present
+// but empty) is malformed -> 400, not silently the default.
+func queryParam(r *http.Request, name string) (string, bool) {
+	vals, ok := r.URL.Query()[name]
+	if !ok || len(vals) == 0 {
+		return "", false
+	}
+	return vals[0], true
 }
 
 // authContext is the propagated metadata: bearer token + tenant + request id.
@@ -103,32 +123,48 @@ func (s *store) tenantUsers(tenant string, includeInactive bool) []User {
 	return out
 }
 
-func encodeCursor(id int64) string {
-	return base64.RawURLEncoding.EncodeToString([]byte("u:" + strconv.FormatInt(id, 10)))
+// Cursors are opaque and tamper-evident: base64url("u:<id>.<hmac>") where
+// hmac is HMAC-SHA256 (truncated) over the payload with a per-process
+// secret. Modified, truncated, appended, padded, or hand-crafted cursors
+// (e.g. base64 of "u:13") all fail verification -> 400.
+func (s *store) encodeCursor(id int64) string {
+	payload := "u:" + strconv.FormatInt(id, 10)
+	mac := hmac.New(sha256.New, s.cursorSecret)
+	mac.Write([]byte(payload))
+	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:16])
+	return base64.RawURLEncoding.EncodeToString([]byte(payload + "." + sig))
 }
-func decodeCursor(c string) (int64, error) {
+func (s *store) decodeCursor(c string) (int64, error) {
 	b, err := base64.RawURLEncoding.DecodeString(c)
-	if err != nil || !strings.HasPrefix(string(b), "u:") {
+	// Canonical encoding only: rejects padding / non-canonical trailing bits.
+	if err != nil || base64.RawURLEncoding.EncodeToString(b) != c {
 		return 0, fmt.Errorf("bad cursor")
 	}
-	id, err := strconv.ParseInt(strings.TrimPrefix(string(b), "u:"), 10, 64)
-	if err != nil || id < 1 {
+	payload, sig, found := strings.Cut(string(b), ".")
+	if !found || !strings.HasPrefix(payload, "u:") {
+		return 0, fmt.Errorf("bad cursor")
+	}
+	mac := hmac.New(sha256.New, s.cursorSecret)
+	mac.Write([]byte(payload))
+	want := base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:16])
+	if !hmac.Equal([]byte(sig), []byte(want)) {
+		return 0, fmt.Errorf("bad cursor")
+	}
+	idStr := strings.TrimPrefix(payload, "u:")
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil || id < 1 || strconv.FormatInt(id, 10) != idStr {
 		return 0, fmt.Errorf("bad cursor")
 	}
 	return id, nil
 }
 
-func (s *store) list(w http.ResponseWriter, r *http.Request) {
-	ctx, ok := authenticate(w, r)
-	if !ok {
-		return
-	}
+func (s *store) list(w http.ResponseWriter, r *http.Request, ctx authContext) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	users := s.tenantUsers(ctx.tenant, false)
 	if r.Header.Get("X-Api-Version") == "v1" { // gray rollback: legacy offset format
 		page, size := 1, 10
-		if v := r.URL.Query().Get("page"); v != "" {
+		if v, present := queryParam(r, "page"); present {
 			n, err := strconv.Atoi(v)
 			if err != nil || n < 1 {
 				errJSON(w, 400, "invalid page")
@@ -136,7 +172,7 @@ func (s *store) list(w http.ResponseWriter, r *http.Request) {
 			}
 			page = n
 		}
-		if v := r.URL.Query().Get("page_size"); v != "" {
+		if v, present := queryParam(r, "page_size"); present {
 			n, err := strconv.Atoi(v)
 			if err != nil || n < 1 {
 				errJSON(w, 400, "invalid page_size")
@@ -159,7 +195,7 @@ func (s *store) list(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit := 10
-	if v := r.URL.Query().Get("limit"); v != "" {
+	if v, present := queryParam(r, "limit"); present {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {
 			errJSON(w, 400, "invalid limit")
@@ -171,8 +207,8 @@ func (s *store) list(w http.ResponseWriter, r *http.Request) {
 		limit = 50
 	}
 	var after int64
-	if c := r.URL.Query().Get("cursor"); c != "" {
-		id, err := decodeCursor(c)
+	if c, present := queryParam(r, "cursor"); present {
+		id, err := s.decodeCursor(c)
 		if err != nil {
 			errJSON(w, 400, "invalid cursor")
 			return
@@ -194,7 +230,7 @@ func (s *store) list(w http.ResponseWriter, r *http.Request) {
 		last := page[len(page)-1].ID
 		for _, u := range users {
 			if u.ID > last {
-				next = encodeCursor(last)
+				next = s.encodeCursor(last)
 				break
 			}
 		}
@@ -202,11 +238,7 @@ func (s *store) list(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"items": page, "next_cursor": next})
 }
 
-func (s *store) get(w http.ResponseWriter, r *http.Request, id int64) {
-	ctx, ok := authenticate(w, r)
-	if !ok {
-		return
-	}
+func (s *store) get(w http.ResponseWriter, r *http.Request, id int64, ctx authContext) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u, exists := s.users[id]
@@ -217,11 +249,7 @@ func (s *store) get(w http.ResponseWriter, r *http.Request, id int64) {
 	writeJSON(w, 200, u)
 }
 
-func (s *store) create(w http.ResponseWriter, r *http.Request) {
-	ctx, ok := authenticate(w, r)
-	if !ok {
-		return
-	}
+func (s *store) create(w http.ResponseWriter, r *http.Request, ctx authContext) {
 	key := r.Header.Get("Idempotency-Key")
 	if key == "" {
 		errJSON(w, 400, "missing Idempotency-Key")
@@ -240,7 +268,8 @@ func (s *store) create(w http.ResponseWriter, r *http.Request) {
 	body.Name = strings.TrimSpace(body.Name)
 	body.Email = strings.ToLower(strings.TrimSpace(body.Email))
 	local, domain, found := strings.Cut(body.Email, "@")
-	if body.Name == "" || !found || local == "" || strings.Contains(domain, "@") ||
+	if body.Name == "" || strings.ContainsRune(body.Name, '\x00') ||
+		strings.ContainsRune(body.Email, '\x00') || !found || local == "" || strings.Contains(domain, "@") ||
 		!strings.Contains(domain, ".") || strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") {
 		errJSON(w, 400, "invalid name or email")
 		return
@@ -264,12 +293,12 @@ func (s *store) create(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	u := &User{ID: s.nextID, Name: body.Name, Email: body.Email, Tenant: ctx.tenant, Status: "active"}
-	if s.pg != nil { // write-through: persist before responding, fail closed
-		if err := s.pg.upsertUser(u); err != nil {
-			errJSON(w, 500, "persistence failed")
-			return
-		}
-		if err := s.pg.upsertIdem(idemKey, idemRecord{fingerprint: fp, userID: u.ID}); err != nil {
+	if s.pg != nil { // write-through, atomic: user+idempotency in ONE
+		// multi-statement simple query = one implicit PG transaction.
+		// On failure nothing is persisted (no partial user without its
+		// idempotency record) and nothing is added in memory: fail closed,
+		// the client may retry the same key after the fault clears.
+		if err := s.pg.createUserAtomic(u, idemKey, idemRecord{fingerprint: fp, userID: u.ID}); err != nil {
 			errJSON(w, 500, "persistence failed")
 			return
 		}
@@ -280,11 +309,7 @@ func (s *store) create(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, u)
 }
 
-func (s *store) deactivate(w http.ResponseWriter, r *http.Request, id int64) {
-	ctx, ok := authenticate(w, r)
-	if !ok {
-		return
-	}
+func (s *store) deactivate(w http.ResponseWriter, r *http.Request, id int64, ctx authContext) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u, exists := s.users[id]
@@ -309,13 +334,28 @@ func (s *store) routes() http.Handler {
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]string{"status": "ok", "version": "v2"})
 	})
+	// Auth BEFORE method routing on every /v1/* path and every method:
+	// an unauthenticated DELETE/PUT/PATCH/OPTIONS/HEAD/... gets 401 (or
+	// 400 for missing tenant), never a 405 that bypasses auth. Only an
+	// authenticated caller with a wrong method gets 405.
+	mux.HandleFunc("/v1", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := authenticate(w, r); !ok {
+			return
+		}
+		errJSON(w, 404, "not found")
+	})
 	mux.HandleFunc("/v1/users", func(w http.ResponseWriter, r *http.Request) {
+		ctx, ok := authenticate(w, r)
+		if !ok {
+			return
+		}
 		switch r.Method {
 		case http.MethodGet:
-			s.list(w, r)
+			s.list(w, r, ctx)
 		case http.MethodPost:
-			s.create(w, r)
+			s.create(w, r, ctx)
 		default:
+			w.Header().Set("Allow", "GET, POST")
 			errJSON(w, 405, "method not allowed")
 		}
 	})
@@ -326,22 +366,33 @@ func (s *store) routes() http.Handler {
 		errJSON(w, 404, "not found")
 	})
 	mux.HandleFunc("/v1/users/", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := authenticate(w, r); !ok {
+		ctx, ok := authenticate(w, r)
+		if !ok {
 			return
 		}
 		rest := strings.TrimPrefix(r.URL.Path, "/v1/users/")
 		parts := strings.Split(rest, "/")
 		id, err := strconv.ParseInt(parts[0], 10, 64)
-		if err != nil {
+		if err != nil || id < 1 {
 			errJSON(w, 404, "not found")
 			return
 		}
-		if len(parts) == 2 && parts[1] == "deactivate" && r.Method == http.MethodPost {
-			s.deactivate(w, r, id)
+		if len(parts) == 2 && parts[1] == "deactivate" {
+			if r.Method != http.MethodPost {
+				w.Header().Set("Allow", "POST")
+				errJSON(w, 405, "method not allowed")
+				return
+			}
+			s.deactivate(w, r, id, ctx)
 			return
 		}
-		if len(parts) == 1 && r.Method == http.MethodGet {
-			s.get(w, r, id)
+		if len(parts) == 1 {
+			if r.Method != http.MethodGet {
+				w.Header().Set("Allow", "GET")
+				errJSON(w, 405, "method not allowed")
+				return
+			}
+			s.get(w, r, id, ctx)
 			return
 		}
 		errJSON(w, 404, "not found")

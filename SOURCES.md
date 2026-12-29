@@ -11,4 +11,5 @@
 - Authorization: the author grants use of this package, including the
   workspace, reference solution, and verifier, for AI model training and
   evaluation, including rewriting/adaptation, with attribution of origin
-  retained in this file.
+  retained in this file. See also `LICENSE` (MIT + express
+  training/evaluation grant) and `PROVENANCE.md`.

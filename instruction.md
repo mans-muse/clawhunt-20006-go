@@ -76,3 +76,25 @@ self-signed dev certificate. The token above is a synthetic test fixture.
   after deactivation is allowed).
 - `Idempotency-Key` is scoped per tenant: the same key in another tenant
   is an independent create, not a replay or conflict.
+- Auth is checked before method routing on every `/v1/*` path (including
+  `/v1` itself): a wrong-method call (DELETE/PUT/PATCH/OPTIONS/HEAD/...)
+  without a token -> 401, without tenant -> 400, never a 405 that
+  bypasses auth. An authenticated wrong-method call -> 405.
+- Cursors are opaque and tamper-evident (server-signed): only a
+  server-issued `next_cursor` is accepted. A flipped, truncated,
+  appended, padded, empty (`cursor=`), or hand-crafted cursor (e.g.
+  base64 of `u:13`) -> 400. Present-but-empty `limit=`/`page=`/
+  `page_size=` are likewise 400, not defaults.
+- gRPC (`$GRPC_PORT`, default 50051) is part of the contract, not
+  optional: metadata `authorization` / `x-tenant-id` / `x-request-id`
+  is propagated on every RPC; `x-request-id` is echoed when sent and
+  generated when absent (initial or trailing metadata, success and
+  error alike); unknown method without auth -> UNAUTHENTICATED (16),
+  with auth -> UNIMPLEMENTED (12); `ListUsers` limit 0 = default 10;
+  tampered/crafted cursor -> INVALID_ARGUMENT (3).
+- Persistence (`DATABASE_URL` set): create persists the user and its
+  idempotency record atomically (one transaction). If persistence
+  fails -> 500 and nothing is stored: after a restart there is no
+  partial user, and retrying the same key/body then succeeds exactly
+  once. Created/deactivated state and idempotent replay survive
+  restarts.

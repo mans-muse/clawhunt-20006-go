@@ -7,6 +7,12 @@ solution issues. This validates the solution's wire client, SCRAM auth and
 write-through/restart-reload logic. It is NOT a real Postgres 16; real
 Postgres runs via docker-compose (postgres:16) where Docker is available.
 Usage: fakepg.py <port>   (password: testpass)
+Transactions: a multi-statement simple query is atomic (implicit
+transaction, like real Postgres); explicit BEGIN/COMMIT/ROLLBACK across
+queries is also honoured with per-connection staging. Set env
+FAKEPG_FAIL_IDEM=1 to make every idempotency insert fail (fault
+injection for atomicity checks: a correct create must then persist
+neither the user nor the idempotency record).
 """
 import base64, hashlib, hmac, os, re, socket, struct, sys, threading
 
@@ -52,28 +58,94 @@ def parse_values(s):
     out.append(cur.strip())
     return out
 
-def handle_query(sql):
+FAIL_IDEM = os.environ.get("FAKEPG_FAIL_IDEM") == "1"
+
+def split_statements(sql):
+    out, cur, i, inq = [], "", 0, False
+    while i < len(sql):
+        ch = sql[i]
+        if inq:
+            cur += ch
+            if ch == "'":
+                if i + 1 < len(sql) and sql[i + 1] == "'":
+                    cur += "'"; i += 2; continue
+                inq = False
+        elif ch == "'":
+            inq = True; cur += ch
+        elif ch == ";":
+            out.append(cur); cur = ""
+        else:
+            cur += ch
+        i += 1
+    out.append(cur)
+    return [x.strip() for x in out if x.strip()]
+
+def apply_statement(sql, users_d, idem_d):
+    """Apply one statement to the given dicts. Returns (rows, tag).
+    Raises ValueError on error (caller decides rollback)."""
     sql_n = " ".join(sql.split())
+    if sql_n.startswith("CREATE TABLE"):
+        return [], "CREATE TABLE"
+    if sql_n.startswith("SELECT id,name,email,tenant,status FROM users"):
+        rows = [[str(u[0]), u[1], u[2], u[3], u[4]] for u in sorted(users_d.values())]
+        return rows, f"SELECT {len(rows)}"
+    if sql_n.startswith("SELECT key,fingerprint,user_id FROM idempotency"):
+        rows = [[k, v[0], str(v[1])] for k, v in idem_d.items()]
+        return rows, f"SELECT {len(rows)}"
+    m = re.match(r"INSERT INTO users\(.*?\) VALUES\((.*)\) ON CONFLICT", sql_n)
+    if m:
+        v = parse_values(m.group(1))
+        users_d[int(v[0])] = (int(v[0]), v[1], v[2], v[3], v[4])
+        return [], "INSERT 0 1"
+    m = re.match(r"INSERT INTO idempotency\(.*?\) VALUES\((.*)\) ON CONFLICT", sql_n)
+    if m:
+        if FAIL_IDEM:
+            raise ValueError("injected failure: idempotency insert")
+        v = parse_values(m.group(1))
+        idem_d[v[0]] = (v[1], int(v[2]))
+        return [], "INSERT 0 1"
+    raise ValueError("unsupported: " + sql_n[:80])
+
+def handle_query(sql, state):
+    """state: per-connection {'tx': (users_copy, idem_copy)|None,
+    'aborted': bool}. Returns (rows, tag, error_or_None).
+    Multi-statement simple query = one implicit transaction: either all
+    statements commit or none does (real Postgres semantics)."""
+    stmts = split_statements(sql)
     with lock:
-        if sql_n.startswith("CREATE TABLE"):
-            return [], "CREATE TABLE"
-        if sql_n.startswith("SELECT id,name,email,tenant,status FROM users"):
-            rows = [[str(u[0]), u[1], u[2], u[3], u[4]] for u in sorted(users.values())]
-            return rows, f"SELECT {len(rows)}"
-        if sql_n.startswith("SELECT key,fingerprint,user_id FROM idempotency"):
-            rows = [[k, v[0], str(v[1])] for k, v in idem.items()]
-            return rows, f"SELECT {len(rows)}"
-        m = re.match(r"INSERT INTO users\(.*?\) VALUES\((.*)\) ON CONFLICT", sql_n)
-        if m:
-            v = parse_values(m.group(1))
-            users[int(v[0])] = (int(v[0]), v[1], v[2], v[3], v[4])
-            return [], "INSERT 0 1"
-        m = re.match(r"INSERT INTO idempotency\(.*?\) VALUES\((.*)\) ON CONFLICT", sql_n)
-        if m:
-            v = parse_values(m.group(1))
-            idem[v[0]] = (v[1], int(v[2]))
-            return [], "INSERT 0 1"
-    return None, "unsupported: " + sql_n[:80]
+        if len(stmts) == 1 and stmts[0].upper() == "BEGIN":
+            if state["tx"] is None:
+                state["tx"] = (dict(users), dict(idem)); state["aborted"] = False
+            return [], "BEGIN", None
+        if len(stmts) == 1 and stmts[0].upper() in ("COMMIT", "ROLLBACK"):
+            verb = stmts[0].upper()
+            if state["tx"] is not None and verb == "COMMIT" and not state["aborted"]:
+                users.clear(); users.update(state["tx"][0])
+                idem.clear(); idem.update(state["tx"][1])
+            state["tx"] = None; state["aborted"] = False
+            return [], verb, None
+        if state["tx"] is not None:
+            if state["aborted"]:
+                return None, None, "current transaction is aborted, commands ignored until end of transaction block"
+            rows, tag = [], "OK"
+            try:
+                for st in stmts:
+                    rows, tag = apply_statement(st, state["tx"][0], state["tx"][1])
+            except ValueError as e:
+                state["aborted"] = True
+                return None, None, str(e)
+            return rows, tag, None
+        # Implicit transaction over the whole simple-query message.
+        staging_u, staging_i = dict(users), dict(idem)
+        rows, tag = [], "OK"
+        try:
+            for st in stmts:
+                rows, tag = apply_statement(st, staging_u, staging_i)
+        except ValueError as e:
+            return None, None, str(e)  # rollback: staging discarded
+        users.clear(); users.update(staging_u)
+        idem.clear(); idem.update(staging_i)
+        return rows, tag, None
 
 def row_desc(ncols):
     payload = struct.pack("!H", ncols)
@@ -124,6 +196,7 @@ def serve(c):
         c.sendall(msg(b"K", struct.pack("!II", 1234, 5678)))
         c.sendall(msg(b"Z", b"I"))
         print("fakepg: SCRAM auth ok", flush=True)
+        state = {"tx": None, "aborted": False}
         while True:
             t, payload = recv_msg(c)
             if t == b"X":
@@ -131,9 +204,9 @@ def serve(c):
             if t != b"Q":
                 continue
             sql = payload.rstrip(b"\0").decode()
-            rows, tag = handle_query(sql)
-            if rows is None:
-                c.sendall(msg(b"E", b"SERROR\0M" + tag.encode() + b"\0\0"))
+            rows, tag, qerr = handle_query(sql, state)
+            if qerr is not None:
+                c.sendall(msg(b"E", b"SERROR\0M" + qerr.encode() + b"\0\0"))
             else:
                 if rows:
                     c.sendall(row_desc(len(rows[0])))

@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -214,11 +215,20 @@ func (p *pgStore) initAndLoad(s *store) error {
 		return err
 	}
 	if len(rows) == 0 {
-		// First boot: persist the deterministic seed.
-		for _, u := range s.users {
-			if err := p.upsertUser(u); err != nil {
-				return err
-			}
+		// First boot: persist the deterministic seed atomically (one
+		// multi-statement simple query = one implicit transaction), so a
+		// crash/failure mid-seed cannot leave a partial seed behind.
+		ids := make([]int64, 0, len(s.users))
+		for id := range s.users {
+			ids = append(ids, id)
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		stmts := make([]string, 0, len(ids))
+		for _, id := range ids {
+			stmts = append(stmts, upsertUserSQL(s.users[id]))
+		}
+		if _, err := p.query(strings.Join(stmts, ";\n")); err != nil {
+			return err
 		}
 		return nil
 	}
@@ -243,20 +253,35 @@ func (p *pgStore) initAndLoad(s *store) error {
 	return nil
 }
 
-func (p *pgStore) upsertUser(u *User) error {
-	_, err := p.query(fmt.Sprintf(
+func upsertUserSQL(u *User) string {
+	return fmt.Sprintf(
 		`INSERT INTO users(id,name,email,tenant,status) VALUES(%d,'%s','%s','%s','%s')
 		 ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name,email=EXCLUDED.email,
 		   tenant=EXCLUDED.tenant,status=EXCLUDED.status`,
-		u.ID, pgEscape(u.Name), pgEscape(u.Email), pgEscape(u.Tenant), pgEscape(u.Status)))
+		u.ID, pgEscape(u.Name), pgEscape(u.Email), pgEscape(u.Tenant), pgEscape(u.Status))
+}
+
+func upsertIdemSQL(key string, rec idemRecord) string {
+	return fmt.Sprintf(
+		`INSERT INTO idempotency(key,fingerprint,user_id) VALUES('%s','%s',%d)
+		 ON CONFLICT(key) DO UPDATE SET fingerprint=EXCLUDED.fingerprint,user_id=EXCLUDED.user_id`,
+		pgEscape(key), pgEscape(rec.fingerprint), rec.userID)
+}
+
+func (p *pgStore) upsertUser(u *User) error {
+	_, err := p.query(upsertUserSQL(u))
 	return err
 }
 
-func (p *pgStore) upsertIdem(key string, rec idemRecord) error {
-	_, err := p.query(fmt.Sprintf(
-		`INSERT INTO idempotency(key,fingerprint,user_id) VALUES('%s','%s',%d)
-		 ON CONFLICT(key) DO UPDATE SET fingerprint=EXCLUDED.fingerprint,user_id=EXCLUDED.user_id`,
-		pgEscape(key), pgEscape(rec.fingerprint), rec.userID))
+// createUserAtomic persists a new user AND its idempotency record in a
+// single multi-statement simple query. PostgreSQL executes the commands
+// in one simple Query message as a single implicit transaction: if the
+// idempotency insert fails, the user insert is rolled back too. There is
+// no window where a user exists without its idempotency record (which
+// would make a same-key retry after restart hit duplicate-email instead
+// of replaying/creating exactly once).
+func (p *pgStore) createUserAtomic(u *User, key string, rec idemRecord) error {
+	_, err := p.query(upsertUserSQL(u) + ";\n" + upsertIdemSQL(key, rec))
 	return err
 }
 

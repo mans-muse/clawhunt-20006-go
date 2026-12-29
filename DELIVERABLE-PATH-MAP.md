@@ -1,0 +1,13 @@
+# Deliverable path map — 20006
+- instruction.md / task.yaml — task contract + clarified edge semantics
+- workspace/ (main.go, go.mod, proto/user.proto) — defective initial service
+- solution/ (main.go, grpc.go, pg.go, go.mod, proto/user.proto) — reference solution (HTTP+gRPC+Postgres)
+- tests/verifier.py + verify.sh — 74-check black-box verifier, fixed denominator
+- README.md — layout, run commands, acceptance mapping
+- ACCEPTANCE.md / ACCEPTANCE-EVIDENCE.md / ACCEPTANCE-EVIDENCE.en.md — criteria + evidence
+- TEST-REPORT.md — test matrix and mutant results
+- evidence.log — real commands + raw output
+- SOURCES.md — source/authorization
+- Dockerfile / docker-compose.yml / coldstart.sh — container reproduction (builds solution/; coldstart replicates Dockerfile steps without Docker)
+- tests/grpcclient/ + tests/fakepg.py — real gRPC client check + offline PG wire fake
+- MANIFEST.sha256 — sha256 of every other file in this package

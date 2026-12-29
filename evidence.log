@@ -1,0 +1,321 @@
+$ go version; python3 --version; uname -srm
+go version go1.22.12 linux/amd64
+Python 3.12.3
+Linux 7.0.0-58-generic x86_64
+
+$ ./verify.sh solution
+PASS candidate_dir_exists
+PASS go_build
+PASS healthz_200
+PASS healthz_status_ok
+PASS no_token_401
+PASS wrong_token_401
+PASS missing_tenant_400
+PASS request_id_echoed
+PASS tenant_header_echoed
+PASS list_only_own_tenant
+PASS cross_tenant_get_404
+PASS own_tenant_get_200
+PASS missing_user_404
+PASS cursor_walk_complete_no_dup
+PASS cursor_walk_sorted
+PASS limit_clamped_50
+PASS invalid_limit=0_400
+PASS invalid_limit=-1_400
+PASS invalid_limit=abc_400
+PASS invalid_cursor_400
+PASS v1_legacy_shape
+PASS v1_legacy_tenant_filtered
+PASS create_without_idempotency_key_400
+PASS create_201
+PASS idempotent_replay_same_user
+PASS idempotency_key_reuse_diff_body_409
+PASS duplicate_email_409
+PASS validation_empty_name_400
+PASS validation_bad_email_400
+PASS same_email_other_tenant_201
+PASS deactivate_200_inactive
+PASS deactivate_idempotent
+PASS inactive_excluded_from_list
+PASS inactive_still_gettable
+PASS cross_tenant_deactivate_404
+RESULT PASS 35/35
+exit=0
+
+$ ./verify.sh workspace   # initial defective workspace
+PASS candidate_dir_exists
+PASS go_build
+PASS healthz_200
+PASS healthz_status_ok
+FAIL no_token_401 -- got 200
+FAIL wrong_token_401 -- got 200
+FAIL missing_tenant_400 -- got 200
+FAIL request_id_echoed -- None
+FAIL tenant_header_echoed -- None
+FAIL list_only_own_tenant -- [{'id': 1, 'name': 'User01', 'email': 'user01@example.test', 'tenant': 'acme', 'status': 'active'}, {'id': 2, 'name': 'User02', 'email': 'user02@example.test', 'tenant': 'globex', 'status': 'active'}]
+FAIL cross_tenant_get_404 -- got 200
+PASS own_tenant_get_200
+PASS missing_user_404
+FAIL cursor_walk_complete_no_dup -- [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+PASS cursor_walk_sorted
+PASS limit_clamped_50
+FAIL invalid_limit=0_400 -- got 200
+FAIL invalid_limit=-1_400 -- got 200
+FAIL invalid_limit=abc_400 -- got 200
+FAIL invalid_cursor_400 -- got 200
+FAIL v1_legacy_shape -- {'items': [{'id': 6, 'name': 'User06', 'email': 'user06@example.test', 'tenant': 'globex', 'status': 'active'}, {'id': 7, 'name': 'User07', 'email': 'user07@example.test', 'tenant': 'acme', 'status': 
+FAIL v1_legacy_tenant_filtered
+FAIL create_without_idempotency_key_400 -- got 201
+PASS create_201
+FAIL idempotent_replay_same_user -- 201 {'id': 28, 'name': 'Nia', 'email': 'nia@example.test', 'tenant': 'acme', 'status': 'active'}
+FAIL idempotency_key_reuse_diff_body_409 -- got 201
+FAIL duplicate_email_409 -- got 201
+FAIL validation_empty_name_400 -- got 201
+FAIL validation_bad_email_400 -- got 201
+PASS same_email_other_tenant_201
+PASS deactivate_200_inactive
+PASS deactivate_idempotent
+PASS inactive_excluded_from_list
+PASS inactive_still_gettable
+FAIL cross_tenant_deactivate_404 -- got 200
+RESULT FAIL 14/35
+exit=1
+
+$ mkdir /tmp/empty20006 && ./verify.sh /tmp/empty20006   # empty submission
+PASS candidate_dir_exists
+FAIL go_build -- go: go.mod file not found in current directory or any parent directory; see 'go help modules'
+
+RESULT FAIL 1/2
+exit=1
+
+$ mutant: copy solution, remove tenant-isolation filter, verify
+PASS candidate_dir_exists
+PASS go_build
+PASS healthz_200
+PASS healthz_status_ok
+PASS no_token_401
+PASS wrong_token_401
+PASS missing_tenant_400
+PASS request_id_echoed
+PASS tenant_header_echoed
+FAIL list_only_own_tenant -- [{'id': 1, 'name': 'User01', 'email': 'user01@example.test', 'tenant': 'acme', 'status': 'active'}, {'id': 2, 'name': 'User02', 'email': 'user02@example.test', 'tenant': 'globex', 'status': 'active'}]
+PASS cross_tenant_get_404
+PASS own_tenant_get_200
+PASS missing_user_404
+FAIL cursor_walk_complete_no_dup -- [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]
+PASS cursor_walk_sorted
+PASS limit_clamped_50
+PASS invalid_limit=0_400
+PASS invalid_limit=-1_400
+PASS invalid_limit=abc_400
+PASS invalid_cursor_400
+FAIL v1_legacy_shape -- {'items': [{'id': 6, 'name': 'User06', 'email': 'user06@example.test', 'tenant': 'globex', 'status': 'active'}, {'id': 7, 'name': 'User07', 'email': 'user07@example.test', 'tenant': 'acme', 'status': 
+FAIL v1_legacy_tenant_filtered
+PASS create_without_idempotency_key_400
+PASS create_201
+PASS idempotent_replay_same_user
+PASS idempotency_key_reuse_diff_body_409
+PASS duplicate_email_409
+PASS validation_empty_name_400
+PASS validation_bad_email_400
+PASS same_email_other_tenant_201
+PASS deactivate_200_inactive
+PASS deactivate_idempotent
+PASS inactive_excluded_from_list
+PASS inactive_still_gettable
+PASS cross_tenant_deactivate_404
+RESULT FAIL 31/35
+exit=1
+
+$ mutant2: copy solution, disable idempotency replay, verify
+PASS candidate_dir_exists
+PASS go_build
+PASS healthz_200
+PASS healthz_status_ok
+PASS no_token_401
+PASS wrong_token_401
+PASS missing_tenant_400
+PASS request_id_echoed
+PASS tenant_header_echoed
+PASS list_only_own_tenant
+PASS cross_tenant_get_404
+PASS own_tenant_get_200
+PASS missing_user_404
+PASS cursor_walk_complete_no_dup
+PASS cursor_walk_sorted
+PASS limit_clamped_50
+PASS invalid_limit=0_400
+PASS invalid_limit=-1_400
+PASS invalid_limit=abc_400
+PASS invalid_cursor_400
+PASS v1_legacy_shape
+PASS v1_legacy_tenant_filtered
+PASS create_without_idempotency_key_400
+PASS create_201
+FAIL idempotent_replay_same_user -- 409 {'error': 'email already exists'}
+FAIL idempotency_key_reuse_diff_body_409 -- got 201
+PASS duplicate_email_409
+PASS validation_empty_name_400
+PASS validation_bad_email_400
+PASS same_email_other_tenant_201
+PASS deactivate_200_inactive
+PASS deactivate_idempotent
+PASS inactive_excluded_from_list
+PASS inactive_still_gettable
+PASS cross_tenant_deactivate_404
+RESULT FAIL 33/35
+exit=1
+
+$ find . -type f | sort
+./Dockerfile
+./README.md
+./SOURCES.md
+./docker-compose.yml
+./evidence.log
+./instruction.md
+./solution/go.mod
+./solution/main.go
+./solution/proto/user.proto
+./task.yaml
+./tests/verifier.py
+./verify.sh
+./workspace/go.mod
+./workspace/main.go
+./workspace/proto/user.proto
+
+$ cold start: cd solution && go build -o /tmp/svc20006 . && PORT=18099 /tmp/svc20006 & curl /healthz; curl list
+{"status":"ok","version":"v2"}
+
+{"items":[{"id":1,"name":"User01","email":"user01@example.test","tenant":"acme","status":"active"},{"id":3,"name":"User03","email":"user03@example.test","tenant":"acme","status":"active"},{"id":5,"name":"User05","email":"user05@example.test","tenant":"acme","status":"active"}],"next_cursor":"dTo1"}
+
+
+=== Gap-closure run 2026-12-29T04:38:12Z ===
+$ command -v docker podman; go version
+(docker/podman NOT available in this environment - compose not executed)
+go version go1.22.12 linux/amd64
+$ ./verify.sh solution
+PASS candidate_dir_exists
+PASS go_build
+PASS healthz_200
+PASS healthz_status_ok
+PASS no_token_401
+PASS wrong_token_401
+PASS missing_tenant_400
+PASS request_id_echoed
+PASS tenant_header_echoed
+PASS list_only_own_tenant
+PASS cross_tenant_get_404
+PASS own_tenant_get_200
+PASS missing_user_404
+PASS cursor_walk_complete_no_dup
+PASS cursor_walk_sorted
+PASS limit_clamped_50
+PASS invalid_limit=0_400
+PASS invalid_limit=-1_400
+PASS invalid_limit=abc_400
+PASS invalid_cursor_400
+PASS v1_legacy_shape
+PASS v1_legacy_tenant_filtered
+PASS create_without_idempotency_key_400
+PASS create_201
+PASS idempotent_replay_same_user
+PASS idempotency_key_reuse_diff_body_409
+PASS duplicate_email_409
+PASS validation_empty_name_400
+PASS validation_bad_email_400
+PASS same_email_other_tenant_201
+PASS deactivate_200_inactive
+PASS deactivate_idempotent
+PASS inactive_excluded_from_list
+PASS inactive_still_gettable
+PASS cross_tenant_deactivate_404
+RESULT PASS 35/35
+exit=0
+$ ./verify.sh workspace | tail -2
+FAIL cross_tenant_deactivate_404 -- got 200
+RESULT FAIL 14/35
+$ mutant: remove tenant isolation, verify | tail -3
+PASS inactive_still_gettable
+PASS cross_tenant_deactivate_404
+RESULT FAIL 31/35
+$ ./coldstart.sh   # Dockerfile steps replicated, real gRPC client
+{"status":"ok","version":"v2"}
+
+{"items":[{"id":1,"name":"User01","email":"user01@example.test","tenant":"acme","status":"active"},{"id":3,"name":"User03","email":"user03@example.test","tenant":"acme","status":"active"},{"id":5,"name":"User05","email":"user05@example.test","tenant":"acme","status":"active"}],"next_cursor":"dTo1"}
+
+PASS grpc_list_h2_status0 HTTP/2.0 grpc-status=0 
+PASS grpc_list_has_user01_acme bytes=147
+PASS grpc_get_user1 HTTP/2.0 grpc-status=0
+PASS grpc_cross_tenant_notfound5 HTTP/2.0 grpc-status=5
+PASS grpc_no_auth_16 HTTP/2.0 grpc-status=16
+PASS grpc_create HTTP/2.0 grpc-status=0
+PASS grpc_create_replay_same HTTP/2.0 grpc-status=0
+GRPC RESULT PASS 6/6
+COLDSTART PASS (no Docker; Dockerfile steps replicated)
+exit=0
+$ PG persistence vs tests/fakepg.py (SCRAM wire fake, NOT real Postgres 16)
+postgres: persistence enabled
+CREATE:
+{"id":26,"name":"Persist Pia","email":"pia@example.test","tenant":"acme","status":"active"}
+
+-- restart svc, same PG state --
+postgres: persistence enabled
+GET /v1/users/26 after restart:
+{"id":26,"name":"Persist Pia","email":"pia@example.test","tenant":"acme","status":"active"}
+
+REPLAY pg-k1 after restart:
+{"id":26,"name":"Persist Pia","email":"pia@example.test","tenant":"acme","status":"active"}
+
+fakepg listening 15507
+fakepg: SCRAM auth ok
+fakepg: conn ended: 
+fakepg: SCRAM auth ok
+$ python3 compose yaml parse
+services ['db', 'usercenter'] db postgres:16-alpine depends {'db': {'condition': 'service_healthy'}}
+$ find . -type f | sort
+./Dockerfile
+./README.md
+./SOURCES.md
+./coldstart.sh
+./docker-compose.yml
+./evidence.log
+./instruction.md
+./solution/go.mod
+./solution/grpc.go
+./solution/main.go
+./solution/pg.go
+./solution/proto/user.proto
+./task.yaml
+./tests/fakepg.py
+./tests/grpcclient/go.mod
+./tests/grpcclient/main.go
+./tests/verifier.py
+./verify.sh
+./workspace/go.mod
+./workspace/main.go
+./workspace/proto/user.proto
+
+=== Merged run 2026-12-29 (gap-closure + 74-check hardening) ===
+$ ./verify.sh solution | tail -1
+RESULT PASS 74/74
+$ ./verify.sh workspace | tail -1
+RESULT FAIL 17/74
+$ ./verify.sh /tmp/empty20006m | tail -1
+RESULT FAIL 1/74
+$ ./coldstart.sh
+{"status":"ok","version":"v2"}
+PASS grpc_list_h2_status0 HTTP/2.0 grpc-status=0
+PASS grpc_list_has_user01_acme bytes=147
+PASS grpc_get_user1 HTTP/2.0 grpc-status=0
+PASS grpc_cross_tenant_notfound5 HTTP/2.0 grpc-status=5
+PASS grpc_no_auth_16 HTTP/2.0 grpc-status=16
+PASS grpc_create HTTP/2.0 grpc-status=0
+PASS grpc_create_replay_same HTTP/2.0 grpc-status=0
+GRPC RESULT PASS 6/6
+COLDSTART PASS (no Docker; Dockerfile steps replicated)
+$ PG persistence vs tests/fakepg.py (SCRAM wire fake, NOT real Postgres 16)
+CREATE: {"id":26,"name":"Persist Pia","email":"pia@example.test","tenant":"acme","status":"active"} [201]
+GET_AFTER_RESTART: {"id":26,"name":"Persist Pia","email":"pia@example.test","tenant":"acme","status":"active"} [200]
+REPLAY_AFTER_RESTART: {"id":26,"name":"Persist Pia","email":"pia@example.test","tenant":"acme","status":"active"} [200]
+SAME_KEY_OTHER_TENANT: {"id":27,"name":"Other Pia","email":"pia2@example.test","tenant":"globex","status":"active"} [201]
+postgres: persistence enabled (both boots)

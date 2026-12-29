@@ -1,0 +1,16 @@
+syntax = "proto3";
+package usercenter.v2;
+// Migration contract: REST gateway forwards to this service contract.
+// Auth metadata (tenant, request-id) must be propagated on every call.
+service UserService {
+  rpc ListUsers(ListUsersRequest) returns (ListUsersResponse);
+  rpc GetUser(GetUserRequest) returns (User);
+  rpc CreateUser(CreateUserRequest) returns (User);
+  rpc DeactivateUser(DeactivateUserRequest) returns (User);
+}
+message User { int64 id = 1; string name = 2; string email = 3; string tenant = 4; string status = 5; }
+message ListUsersRequest { string cursor = 1; int32 limit = 2; string tenant = 3; }
+message ListUsersResponse { repeated User items = 1; string next_cursor = 2; }
+message GetUserRequest { int64 id = 1; string tenant = 2; }
+message CreateUserRequest { string name = 1; string email = 2; string tenant = 3; string idempotency_key = 4; }
+message DeactivateUserRequest { int64 id = 1; string tenant = 2; }

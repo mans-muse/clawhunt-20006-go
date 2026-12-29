@@ -1,0 +1,33 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: svc
+      POSTGRES_PASSWORD: svc-pass-2026
+      POSTGRES_DB: usercenter
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U svc -d usercenter"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+  usercenter:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PORT: "8080"
+      GRPC_PORT: "50051"
+      DATABASE_URL: "postgres://svc:svc-pass-2026@db:5432/usercenter?sslmode=disable"
+    ports:
+      - "8080:8080"
+      - "50051:50051"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+volumes:
+  pgdata:

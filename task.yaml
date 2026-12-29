@@ -1,0 +1,14 @@
+id: 20006
+title: "B5 refactor/migration - Go microservice - medium - #10993"
+stack: Go 1.22 (standard library only) + gRPC (HTTP/2) + Postgres 16 (compose)
+topic: "User-center REST -> versioned service contract: cursor pagination, auth/tenant passthrough, idempotent create, gray rollback to v1"
+workspace: workspace/
+solution: solution/
+verifier: tests/verifier.py
+verify_command: "./verify.sh [candidate_dir]"
+acceptance_criteria:
+  - "Complete task: instruction, initial workspace, reference solution, verifier present"
+  - "Environment starts independently and reproduces stably (go build + PORT, or docker compose)"
+  - "Verifier independently covers function and regression with correctness checks"
+  - "Incomplete/evading implementations fail; different correct implementations pass"
+  - "Source and authorization statement included (SOURCES.md)"
